@@ -1,22 +1,22 @@
 """
-                    GNU GENERAL PUBLIC LICENSE
-                      Version 3, 29 June 2007
+                GNU GENERAL PUBLIC LICENSE
+                  Version 3, 29 June 2007
 
-    Risk Assessment and Adaptation for Critical Infrastructure (RA2CE).
-    Copyright (C) 2023-2026 Stichting Deltares
+Risk Assessment and Adaptation for Critical Infrastructure (RA2CE).
+Copyright (C) 2023-2026 Stichting Deltares
 
-    This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU General Public License as published by
-    the Free Software Foundation, either version 3 of the License, or
-    (at your option) any later version.
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
 
-    This program is distributed in the hope that it will be useful,
-    but WITHOUT ANY WARRANTY; without even the implied warranty of
-    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-    GNU General Public License for more details.
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
 
-    You should have received a copy of the GNU General Public License
-    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.
 """
 
 import logging
@@ -30,11 +30,10 @@ from affine import Affine
 from geopandas import GeoDataFrame
 from networkx import Graph, set_edge_attributes
 from numpy import nan
-from rasterio.features import shapes
-from rasterio.mask import mask
+from rasterio.features import geometry_window, shapes
 from rasterstats import zonal_stats
-from shapely.geometry import LineString, box, shape
-from shapely.ops import unary_union
+from shapely.geometry import box, shape
+from shapely.strtree import STRtree
 from tqdm import tqdm
 
 from ra2ce.network.hazard.hazard_common_functions import (
@@ -64,37 +63,103 @@ class HazardIntersectBuilderForTif(HazardIntersectBuilderBase):
         """
         return list(zip(self.hazard_names, self.ra2ce_names))
 
-    def _fraction_flooded_array(
-        self, line: LineString, src: rasterio.io.DatasetReader
-    ) -> float:
-        """
-        Calculates the fraction of a linestring that overlaps with a hazard raster (values > 0).
+    def _prepare_flooded_area(
+        self, network: GeoDataFrame, src: rasterio.io.DatasetReader
+    ) -> tuple[np.ndarray, list, STRtree | None]:
+        """Read only the network's raster window and index its flooded pixels."""
+        bounds = network.total_bounds
+        if not np.isfinite(bounds).all():
+            return np.array([], dtype=int), [], None
 
-        Args:
-            line (LineString): The linestring to check.
-            src (rasterio.io.DatasetReader): An open rasterio dataset.
+        window = geometry_window(src, [box(*bounds).__geo_interface__])
+        raster_array = src.read(1, window=window)
+        valid_pixels = src.read_masks(1, window=window) > 0
+        flooded_mask = valid_pixels & np.isfinite(raster_array) & (raster_array > 0)
 
-        Returns:
-            float: Fraction of the linestring overlapping raster cells with value > 0.
-        """
-        bbox_line = box(*line.bounds)
-        try:
-            out_image, out_transform = mask(
-                src, [bbox_line], crop=True, all_touched=True
+        active_rows = np.flatnonzero(flooded_mask.any(axis=1))
+        active_cols = np.flatnonzero(flooded_mask.any(axis=0))
+        if not len(active_rows):
+            return np.array([], dtype=int), [], None
+
+        row_start, row_stop = active_rows[0], active_rows[-1] + 1
+        col_start, col_stop = active_cols[0], active_cols[-1] + 1
+        flooded_window = flooded_mask[row_start:row_stop, col_start:col_stop]
+        flooded_transform = src.window_transform(window) * Affine.translation(
+            col_start, row_start
+        )
+        flooded_geometries = [
+            shape(geometry)
+            for geometry, _ in shapes(
+                flooded_window.astype(np.uint8),
+                mask=flooded_window,
+                transform=flooded_transform,
             )
-            flooded_cells = unary_union(
-                [
-                    shape(x[0])
-                    for x in shapes(out_image[0], transform=out_transform)
-                    if x[-1] > 0
-                ]
+        ]
+        if not flooded_geometries:
+            return np.array([], dtype=int), [], None
+
+        pairs = network.sindex.query(flooded_geometries, predicate="intersects")
+        candidate_indices = (
+            np.unique(pairs[1]) if pairs.size else np.array([], dtype=int)
+        )
+        return candidate_indices, flooded_geometries, STRtree(flooded_geometries)
+
+    def _overlay_candidate_values(
+        self,
+        network: GeoDataFrame,
+        candidate_indices: np.ndarray,
+        flooded_geometries: list,
+        flooded_tree: STRtree,
+        hazard_tif_file: Path,
+        hazard_name: str,
+        include_all_stats: bool = False,
+    ) -> tuple[list[dict], list[float]]:
+        geometries = [network.geometry.iloc[index] for index in candidate_indices]
+        if include_all_stats:
+            flood_stats = zonal_stats(
+                geometries,
+                str(hazard_tif_file),
+                all_touched=True,
+                stats="min max",
+                add_stats={"mean": get_valid_mean},
             )
-            flooded_cells = GeoDataFrame({"geometry": [flooded_cells]})
-            line_intersect = flooded_cells.intersection(line)
-            return line_intersect.length.sum() / line.length
-        except Exception as e:
-            logging.info(f"_fraction_flooded_array() {e} \n for line {line}")
-            return 0
+            stat_keys = ("min", "max", "mean")
+        elif self.hazard_aggregate_wl == "mean":
+            flood_stats = zonal_stats(
+                geometries,
+                str(hazard_tif_file),
+                all_touched=True,
+                add_stats={"mean": get_valid_mean},
+            )
+            stat_keys = (self.hazard_aggregate_wl,)
+        else:
+            flood_stats = zonal_stats(
+                geometries,
+                str(hazard_tif_file),
+                all_touched=True,
+                stats=f"{self.hazard_aggregate_wl}",
+            )
+            stat_keys = (self.hazard_aggregate_wl,)
+
+        hazard_values = [
+            {key: stats[key] if stats[key] else 0 for key in stat_keys}
+            for stats in flood_stats
+        ]
+        fractions = []
+        for line in tqdm(
+            geometries,
+            total=len(geometries),
+            desc="Fraction with hazard overlay with " + hazard_name,
+        ):
+            if line.length == 0:
+                fractions.append(0)
+                continue
+            intersections = (
+                line.intersection(flooded_geometries[index]).length
+                for index in flooded_tree.query(line)
+            )
+            fractions.append(sum(intersections) / line.length)
+        return hazard_values, fractions
 
     def _from_networkx(self, hazard_overlay: Graph) -> Graph:
         """Overlays the hazard raster over the road segments graph.
@@ -136,72 +201,51 @@ class HazardIntersectBuilderForTif(HazardIntersectBuilderBase):
                 {"geometry": [edata["geometry"] for u, v, k, edata in edges_geoms]}
             )
 
-            # Open raster once for both operations
+            value_key = ra2ce_name + "_" + self.hazard_aggregate_wl[:2]
+            fraction_key = ra2ce_name + "_fr"
+            set_edge_attributes(
+                hazard_overlay,
+                {
+                    (u, v, k): {value_key: 0.0, fraction_key: 0.0}
+                    for u, v, k, _ in edges_geoms
+                },
+            )
+
             with rasterio.open(hazard_tif_file) as src:
-                raster_array = src.read(1)
-                raster_transform = src.transform
-                nodata_value = src.nodata
-
-                tqdm.pandas(desc="Graph hazard overlay with " + hazard_name)
-                if self.hazard_aggregate_wl == "mean":
-                    flood_stats = gdf.geometry.progress_apply(
-                        lambda x: zonal_stats(
-                            x,
-                            raster_array,
-                            affine=raster_transform,
-                            all_touched=True,
-                            add_stats={"mean": get_valid_mean},
-                            nodata=nodata_value,
-                        )
-                    )
-                else:
-                    flood_stats = gdf.geometry.progress_apply(
-                        lambda x: zonal_stats(
-                            x,
-                            raster_array,
-                            affine=raster_transform,
-                            all_touched=True,
-                            stats=f"{self.hazard_aggregate_wl}",
-                            nodata=nodata_value,
-                        )
-                    )
-
-                try:
-                    flood_stats = flood_stats.apply(
-                        lambda x: (
-                            x[0][self.hazard_aggregate_wl]
-                            if x[0][self.hazard_aggregate_wl]
-                            else 0
-                        )
-                    )
-                    set_edge_attributes(
-                        hazard_overlay,
-                        {
-                            (edges[0], edges[1], edges[2]): {
-                                ra2ce_name + "_" + self.hazard_aggregate_wl[:2]: x
-                            }
-                            for x, edges in zip(flood_stats, edges_geoms)
-                        },
-                    )
-                except KeyError:
-                    logging.warning(
-                        "No aggregation method ('aggregate_wl') is chosen - choose from 'max', 'min' or 'mean'."
-                    )
-
-                # Get the fraction of the road that is intersecting with the hazard
-                tqdm.pandas(
-                    desc="Graph fraction with hazard overlay with " + hazard_name
+                candidate_indices, flooded_geometries, flooded_tree = (
+                    self._prepare_flooded_area(gdf, src)
                 )
-
-                graph_fraction_flooded = gdf.geometry.progress_apply(
-                    lambda x: self._fraction_flooded_array(x, src)
+                logging.info(
+                    "Hazard %s intersects %d of %d network edges",
+                    hazard_name,
+                    len(candidate_indices),
+                    len(gdf),
                 )
-                graph_fraction_flooded = graph_fraction_flooded.fillna(0)
+                if not len(candidate_indices):
+                    return
+
+                hazard_values, fractions = self._overlay_candidate_values(
+                    gdf,
+                    candidate_indices,
+                    flooded_geometries,
+                    flooded_tree,
+                    hazard_tif_file,
+                    hazard_name,
+                )
                 set_edge_attributes(
                     hazard_overlay,
                     {
-                        (edges[0], edges[1], edges[2]): {ra2ce_name + "_fr": x}
-                        for x, edges in zip(graph_fraction_flooded, edges_geoms)
+                        (
+                            edges_geoms[index][0],
+                            edges_geoms[index][1],
+                            edges_geoms[index][2],
+                        ): {
+                            value_key: value[self.hazard_aggregate_wl],
+                            fraction_key: fraction,
+                        }
+                        for index, value, fraction in zip(
+                            candidate_indices, hazard_values, fractions
+                        )
                     },
                 )
 
@@ -244,44 +288,45 @@ class HazardIntersectBuilderForTif(HazardIntersectBuilderBase):
             )
             validate_extent_graph(extent_graph, hazard_tif_file)
 
-            # Open raster once for both operations
+            value_keys = {
+                "min": ra2ce_name + "_mi",
+                "max": ra2ce_name + "_ma",
+                "mean": ra2ce_name + "_me",
+            }
+            fraction_key = ra2ce_name + "_fr"
+            for value_key in value_keys.values():
+                hazard_overlay[value_key] = 0.0
+            hazard_overlay[fraction_key] = 0.0
+
             with rasterio.open(hazard_tif_file) as src:
-                raster_array = src.read(1)
-                raster_transform = src.transform
-                nodata_value = src.nodata
-
-                tqdm.pandas(desc="Network hazard overlay with " + hazard_name)
-                flood_stats = hazard_overlay.geometry.progress_apply(
-                    lambda _geom_vector: zonal_stats(
-                        vectors=_geom_vector,
-                        raster=raster_array,
-                        affine=raster_transform,
-                        all_touched=True,
-                        stats="min max",
-                        add_stats={"mean": get_valid_mean},
-                        nodata=nodata_value,
-                    )
+                candidate_indices, flooded_geometries, flooded_tree = (
+                    self._prepare_flooded_area(hazard_overlay, src)
                 )
-
-                def _get_attributes(gen_flood_stat: list[dict]) -> tuple:
-                    # Just get the first element of the generator
-                    _flood_stat = gen_flood_stat[0]
-                    return _flood_stat["min"], _flood_stat["max"], _flood_stat["mean"]
-
-                (
-                    hazard_overlay[ra2ce_name + "_mi"],
-                    hazard_overlay[ra2ce_name + "_ma"],
-                    hazard_overlay[ra2ce_name + "_me"],
-                ) = list(zip(*map(_get_attributes, flood_stats)))
-
-                tqdm.pandas(
-                    desc="Network fraction with hazard overlay with " + hazard_name
+                logging.info(
+                    "Hazard %s intersects %d of %d network geometries",
+                    hazard_name,
+                    len(candidate_indices),
+                    len(hazard_overlay),
                 )
-                hazard_overlay[
-                    ra2ce_name + "_fr"
-                ] = hazard_overlay.geometry.progress_apply(
-                    lambda x: self._fraction_flooded_array(x, src)
+                if not len(candidate_indices):
+                    return
+
+                hazard_values, fractions = self._overlay_candidate_values(
+                    hazard_overlay,
+                    candidate_indices,
+                    flooded_geometries,
+                    flooded_tree,
+                    hazard_tif_file,
+                    hazard_name,
+                    include_all_stats=True,
                 )
+                for key, value_key in value_keys.items():
+                    hazard_overlay.iloc[
+                        candidate_indices, hazard_overlay.columns.get_loc(value_key)
+                    ] = [values[key] for values in hazard_values]
+                hazard_overlay.iloc[
+                    candidate_indices, hazard_overlay.columns.get_loc(fraction_key)
+                ] = fractions
 
         self._overlay_hazard_files(overlay_geodataframe)
         return hazard_overlay
