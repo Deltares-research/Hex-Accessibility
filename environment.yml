@@ -1,0 +1,13 @@
+name: hex-accessibility
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - ipykernel
+  - ipywidgets
+  - jupyterlab
+  - pip:
+      - folium
+      - geohexgrid
+      - matplotlib
