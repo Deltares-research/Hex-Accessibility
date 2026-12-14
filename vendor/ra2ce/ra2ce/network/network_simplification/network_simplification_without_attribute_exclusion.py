@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 import networkx as nx
 from osmnx.simplification import simplify_graph
+from shapely.geometry import LineString, Point
 
 from ra2ce.network.networks_utils import add_x_y_to_nodes
 
@@ -45,8 +46,45 @@ class NetworkSimplificationWithoutAttributeExclusion:
         """
         _complex_graph = add_x_y_to_nodes(self.nx_graph)
         _simple_graph = simplify_graph(
-            _complex_graph, remove_rings=True, track_merged=False
+            _complex_graph, remove_rings=True, track_merged=True
         )
+
+        for _, _, _, data in _simple_graph.edges(keys=True, data=True):
+            merged_edges = data.pop("merged_edges", None)
+            if not merged_edges:
+                continue
+
+            coordinates = []
+            for u, v in merged_edges:
+                edge_data = next(iter(_complex_graph.get_edge_data(u, v).values()))
+                start = Point(
+                    _complex_graph.nodes[u]["x"], _complex_graph.nodes[u]["y"]
+                )
+                end = Point(
+                    _complex_graph.nodes[v]["x"], _complex_graph.nodes[v]["y"]
+                )
+                geometry = edge_data.get("geometry")
+                if geometry is None:
+                    segment = [start.coords[0], end.coords[0]]
+                else:
+                    if not isinstance(geometry, LineString) or geometry.is_empty:
+                        raise ValueError(f"Invalid geometry for edge {u!r} to {v!r}")
+                    segment = list(geometry.coords)
+                    forward = start.distance(Point(segment[0])) + end.distance(
+                        Point(segment[-1])
+                    )
+                    reverse = start.distance(Point(segment[-1])) + end.distance(
+                        Point(segment[0])
+                    )
+                    if reverse < forward:
+                        segment.reverse()
+
+                if coordinates and coordinates[-1] == segment[0]:
+                    coordinates.extend(segment[1:])
+                else:
+                    coordinates.extend(segment)
+
+            data["geometry"] = LineString(coordinates)
 
         logging.info(
             "Graph simplified from %s to %s nodes and %s to %s edges.",

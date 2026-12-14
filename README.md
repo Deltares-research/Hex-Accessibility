@@ -17,3 +17,9 @@ python -m ipykernel install --user --name hex-accessibility --display-name "Pyth
 ```
 
 The editable install uses the in-repository RA2CE source and installs its declared dependencies. In VS Code, select the `Python (Hex Accessibility)` kernel for the notebooks.
+
+The OSMnx-based graph simplification preserves original line vertices when
+merging graph edges. To regenerate older outputs with this change, use a fresh
+output directory: existing graph files are reused when
+`reuse_network_output=True`. Setting it to `False` removes the existing
+`static/output_graph` directory and its contents before rebuilding.
