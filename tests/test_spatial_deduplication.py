@@ -2,16 +2,30 @@ import ast
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import geopandas as gpd
 import networkx as nx
 from shapely.geometry import Point
 
+import deduplicate_nodes_optimized
 from deduplicate_nodes_optimized import remove_duplicate_nodes_spatial
 
 
 class SpatialDeduplicationTests(unittest.TestCase):
-    def test_notebook_deduplicates_before_splitting_and_not_after_filtering(self):
+    def test_progress_bar_respects_verbose(self):
+        graph = nx.MultiGraph()
+        graph.add_node(1)
+        nodes = gpd.GeoDataFrame({"node": [1]}, geometry=[Point(0, 0)], crs="EPSG:28992")
+        for verbose in (False, True):
+            with self.subTest(verbose=verbose), patch.object(
+                deduplicate_nodes_optimized, "tqdm", side_effect=lambda values, **kwargs: values
+            ) as progress:
+                remove_duplicate_nodes_spatial(graph, nodes, 1, verbose)
+                self.assertEqual(progress.call_args.kwargs["disable"], not verbose)
+                self.assertEqual(progress.call_args.kwargs["desc"], "Finding duplicate nodes")
+
+    def test_notebook_deduplicates_after_splitting_and_not_after_filtering(self):
         path = Path(__file__).resolve().parents[1] / "scripts" / "3.Accessibility_method.ipynb"
         notebook = json.loads(path.read_text(encoding="utf-8"))
         sources = ["".join(cell["source"]) for cell in notebook["cells"] if cell["cell_type"] == "code"]
@@ -19,7 +33,7 @@ class SpatialDeduplicationTests(unittest.TestCase):
         hazard = next(source for source in sources if "G_hazard = filter_hazard_graph(" in source)
         ast.parse(base)
         ast.parse(hazard)
-        self.assertLess(base.index("remove_duplicate_nodes_spatial("), base.index("split_all_edges_through_cells("))
+        self.assertLess(base.index("split_all_edges_through_cells("), base.index("remove_duplicate_nodes_spatial("))
         self.assertNotIn("remove_duplicate_nodes_", hazard)
 
     def test_node_column_and_parallel_edges_are_preserved(self):

@@ -17,6 +17,7 @@ import geopandas as gpd
 import networkx as nx
 import numpy as np
 from shapely.strtree import STRtree
+from tqdm.auto import tqdm
 
 
 def remove_duplicate_nodes_spatial(
@@ -71,6 +72,8 @@ def remove_duplicate_nodes_spatial(
     if any(node not in G for node in node_ids):
         raise ValueError("node GeoDataFrame contains IDs absent from the graph")
 
+    if verbose:
+        print("Building node spatial index...")
     geometries = node_gdf.geometry.to_numpy()
     tree = STRtree(geometries)
     processed = np.zeros(len(node_gdf), dtype=bool)
@@ -81,7 +84,9 @@ def remove_duplicate_nodes_spatial(
     if verbose:
         print(f"Searching {len(node_gdf)} nodes within {tolerance} CRS units...")
 
-    for position, geometry in enumerate(geometries):
+    for position, geometry in enumerate(
+        tqdm(geometries, desc="Finding duplicate nodes", disable=not verbose)
+    ):
         if processed[position] or geometry is None or geometry.is_empty:
             continue
         nearby = tree.query(geometry, predicate="dwithin", distance=tolerance)
@@ -100,6 +105,8 @@ def remove_duplicate_nodes_spatial(
         return G, node_gdf
 
     # Relabeling preserves parallel edges, including edges between merged nodes.
+    if verbose:
+        print(f"Merging {len(mapping)} duplicate nodes and copying the graph...")
     G_clean = nx.relabel_nodes(G, mapping, copy=True)
     for representative in set(mapping.values()):
         G_clean.nodes[representative].clear()

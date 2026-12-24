@@ -14,6 +14,8 @@ from shapely.geometry import LineString, Point, box
 from shapely.ops import substring as shp_substring, transform as shp_transform
 from tqdm import tqdm
 
+from deduplicate_nodes_optimized import remove_duplicate_nodes_spatial
+
 
 def load_helpers():
     notebook_path = Path(__file__).resolve().parents[1] / "scripts" / "3.Accessibility_method.ipynb"
@@ -94,6 +96,37 @@ class AccessibilityGeometryTests(unittest.TestCase):
         self.assertEqual(graph.number_of_nodes(), 3)
         self.assertEqual(graph.number_of_edges(), 2)
         self.assertTrue(all(data["geometry"] is not None for _, _, data in graph.edges(data=True)))
+
+    def test_parallel_edges_create_split_nodes_which_deduplicate_before_hazard_filter(self):
+        graph = self.make_graph()
+        graph.edges[1, 2, 0].update(EV_ma=0.0, EV_fr=1.0)
+        graph.add_edge(1, 2, EV_ma=1.0, EV_fr=1.0)
+        self.helpers["project_graph_coords"](graph, "EPSG:4326", "EPSG:28992")
+        edges = self.helpers["build_edge_gdf_multigraph"](graph, "EPSG:28992")
+        midpoint = edges.geometry.iloc[0].interpolate(0.5, normalized=True)
+        grid = gpd.GeoDataFrame(
+            {"centroid": [midpoint]},
+            geometry=[box(midpoint.x - 10, midpoint.y - 10, midpoint.x + 10, midpoint.y + 10)],
+            crs="EPSG:28992",
+        )
+        nodes = gpd.GeoDataFrame(
+            [{"node": node, "geometry": data["geometry"]} for node, data in graph.nodes(data=True)],
+            crs="EPSG:4326",
+        ).to_crs("EPSG:28992")
+
+        graph, nodes, _ = self.helpers["split_all_edges_through_cells"](grid, graph, nodes, "EPSG:28992")
+        self.assertEqual(len(graph), 4)
+        graph, nodes = remove_duplicate_nodes_spatial(graph, nodes, tolerance=1.0, verbose=False)
+
+        self.assertEqual(len(graph), 3)
+        self.assertEqual(graph.number_of_edges(), 4)
+        self.assertEqual(set(graph), set(nodes["node"]))
+        hazard = graph.copy()
+        hazard.remove_edges_from(
+            [(u, v, k) for u, v, k, data in hazard.edges(keys=True, data=True) if data["EV_ma"] > 0.1]
+        )
+        self.assertEqual(hazard.number_of_edges(), 2)
+        self.assertTrue(nx.has_path(hazard, 1, 2))
 
     def test_export_round_trip_contains_projected_line_geometry(self):
         graph = self.make_graph()
